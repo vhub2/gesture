@@ -1,0 +1,434 @@
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#07000f;font-family:'Georgia',serif;overflow:hidden;color:#e8d0ff;user-select:none}
+#scene{position:relative;width:100%;height:600px;overflow:hidden;background:radial-gradient(ellipse 90% 70% at 50% 30%,#1a0035 0%,#0d0020 50%,#04000c 100%)}
+canvas#churchCanvas{position:absolute;inset:0;width:100%;height:100%}
+#camWrap{position:absolute;bottom:12px;right:12px;width:140px;height:105px;border-radius:8px;overflow:hidden;border:1.5px solid rgba(180,80,255,0.4);box-shadow:0 0 16px rgba(180,60,255,0.3)}
+#cam{width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+#camCanvas{position:absolute;inset:0;width:100%;height:100%;transform:scaleX(-1)}
+#gestureHUD{position:absolute;top:14px;left:50%;transform:translateX(-50%);text-align:center;pointer-events:none}
+#gestureName{font-size:13px;letter-spacing:0.35em;text-transform:uppercase;color:rgba(220,170,255,0.9);text-shadow:0 0 12px rgba(200,100,255,0.8);min-height:20px}
+#gestureDesc{font-size:11px;letter-spacing:0.25em;color:rgba(180,120,220,0.5);margin-top:4px}
+#startBtn{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);background:rgba(100,20,160,0.7);border:1.5px solid rgba(180,80,255,0.7);color:#e0b0ff;font-family:'Georgia',serif;font-size:13px;letter-spacing:0.35em;padding:14px 32px;cursor:pointer;border-radius:4px;text-transform:uppercase;box-shadow:0 0 30px rgba(180,60,255,0.3);transition:all 0.3s;z-index:50}
+#startBtn:hover{background:rgba(140,40,200,0.8);box-shadow:0 0 50px rgba(200,80,255,0.5)}
+#guide{position:absolute;bottom:12px;left:12px;display:flex;flex-direction:column;gap:6px;z-index:10}
+.g-row{display:flex;align-items:center;gap:8px;font-size:10px;letter-spacing:0.2em;color:rgba(180,130,220,0.6)}
+.g-dot{width:8px;height:8px;border-radius:50%;flex-shrink:0}
+#statusMsg{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);font-size:11px;letter-spacing:0.3em;color:rgba(180,100,220,0.6);text-align:center;pointer-events:none}
+</style>
+
+<div id="scene">
+  <canvas id="churchCanvas"></canvas>
+
+  <div id="gestureHUD">
+    <div id="gestureName">Show your hand to begin</div>
+    <div id="gestureDesc">Allow camera access then click Start</div>
+  </div>
+
+  <div id="guide">
+    <div class="g-row"><div class="g-dot" style="background:#cc66ff;box-shadow:0 0 6px #cc66ff"></div>Open hand — all columns glow</div>
+    <div class="g-row"><div class="g-dot" style="background:#ff44aa;box-shadow:0 0 6px #ff44aa"></div>Fist — altar blooms</div>
+    <div class="g-row"><div class="g-dot" style="background:#44ccff;box-shadow:0 0 6px #44ccff"></div>Point up — left columns</div>
+    <div class="g-row"><div class="g-dot" style="background:#ffaa22;box-shadow:0 0 6px #ffaa22"></div>Peace sign — right columns</div>
+    <div class="g-row"><div class="g-dot" style="background:#44ff99;box-shadow:0 0 6px #44ff99"></div>Thumbs up — floor aisle</div>
+    <div class="g-row"><div class="g-dot" style="background:#ff6644;box-shadow:0 0 6px #ff6644"></div>L-shape — ceiling arches</div>
+  </div>
+
+  <div id="camWrap" style="display:none">
+    <video id="cam" autoplay playsinline muted></video>
+    <canvas id="camCanvas"></canvas>
+  </div>
+
+  <button id="startBtn">Start Camera + Music</button>
+  <div id="statusMsg"></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script>
+const churchCanvas = document.getElementById('churchCanvas');
+const ctx = churchCanvas.getContext('2d');
+const scene = document.getElementById('scene');
+
+let W, H;
+function resize() {
+  W = scene.offsetWidth;
+  H = scene.offsetHeight;
+  churchCanvas.width = W;
+  churchCanvas.height = H;
+}
+resize();
+window.addEventListener('resize', resize);
+
+let lights = {
+  leftBack: 0, leftMid: 0, leftFront: 0,
+  rightBack: 0, rightMid: 0, rightFront: 0,
+  altar: 0, aisle: 0, ceiling: 0, all: 0
+};
+let targetLights = { ...lights };
+let currentGesture = 'none';
+let audioCtx = null;
+let oscillators = [];
+let activeNotes = [];
+
+const GESTURES = {
+  open:    { name: 'Open Hand',   desc: 'All columns ignite',    color: '#cc66ff', lights: ['leftBack','leftMid','leftFront','rightBack','rightMid','rightFront'], notes: [261.6,329.6,392,523.2] },
+  fist:    { name: 'Fist',        desc: 'Altar blooms in light', color: '#ff44aa', lights: ['altar'],  notes: [220,277.2,330,440] },
+  point:   { name: 'Point Up',    desc: 'Left columns rise',     color: '#44ccff', lights: ['leftBack','leftMid','leftFront'], notes: [293.7,370,440] },
+  peace:   { name: 'Peace Sign',  desc: 'Right columns rise',    color: '#ffaa22', lights: ['rightBack','rightMid','rightFront'], notes: [349.2,440,523.2] },
+  thumbs:  { name: 'Thumbs Up',   desc: 'The aisle glows',       color: '#44ff99', lights: ['aisle'],  notes: [196,246.9,293.7,392] },
+  l_shape: { name: 'L Shape',     desc: 'Gothic ceiling ignites',color: '#ff6644', lights: ['ceiling'],notes: [164.8,207.6,261.6,329.6] },
+  none:    { name: '',            desc: '',                       color: '#666',    lights: [],          notes: [] }
+};
+
+function playNotes(notes) {
+  if (!audioCtx) return;
+  stopNotes();
+  notes.forEach((freq, i) => {
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = i % 2 === 0 ? 'sine' : 'triangle';
+    osc.frequency.value = freq;
+    gain.gain.setValueAtTime(0, audioCtx.currentTime);
+    gain.gain.linearRampToValueAtTime(0.06, audioCtx.currentTime + 0.08);
+    gain.gain.exponentialRampToValueAtTime(0.03, audioCtx.currentTime + 1.5);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start();
+    osc.stop(audioCtx.currentTime + 3);
+    oscillators.push({ osc, gain });
+  });
+}
+
+function stopNotes() {
+  oscillators.forEach(({ osc, gain }) => {
+    try {
+      gain.gain.setValueAtTime(gain.gain.value, audioCtx.currentTime);
+      gain.gain.linearRampToValueAtTime(0.0001, audioCtx.currentTime + 0.3);
+      osc.stop(audioCtx.currentTime + 0.3);
+    } catch(e) {}
+  });
+  oscillators = [];
+}
+
+function setGesture(g) {
+  if (g === currentGesture) return;
+  currentGesture = g;
+  const info = GESTURES[g];
+
+  Object.keys(targetLights).forEach(k => targetLights[k] = 0);
+  if (g !== 'none') {
+    info.lights.forEach(k => { targetLights[k] = 1; });
+    playNotes(info.notes);
+  } else {
+    stopNotes();
+  }
+
+  document.getElementById('gestureName').textContent = info.name || 'No gesture detected';
+  document.getElementById('gestureName').style.color = info.color;
+  document.getElementById('gestureName').style.textShadow = `0 0 12px ${info.color}`;
+  document.getElementById('gestureDesc').textContent = info.desc || 'Show a gesture to your camera';
+}
+
+function detectGesture(landmarks) {
+  if (!landmarks || landmarks.length === 0) { setGesture('none'); return; }
+  const lm = landmarks[0];
+
+  const tip = (i) => lm[i];
+  const pip = (i) => lm[i - 2];
+
+  function fingerUp(base, tip_idx) {
+    return tip(tip_idx).y < pip(tip_idx).y;
+  }
+
+  const thumb = lm[4].x < lm[3].x;
+  const index = fingerUp(6,8);
+  const middle = fingerUp(10,12);
+  const ring = fingerUp(14,16);
+  const pinky = fingerUp(18,20);
+
+  const count = [index,middle,ring,pinky].filter(Boolean).length;
+
+  if (count === 4 && !thumb) { setGesture('open'); return; }
+  if (count === 0 && !thumb) { setGesture('fist'); return; }
+  if (index && !middle && !ring && !pinky) { setGesture('point'); return; }
+  if (index && middle && !ring && !pinky) { setGesture('peace'); return; }
+  if (!index && !middle && !ring && !pinky && thumb) { setGesture('thumbs'); return; }
+  if (index && !middle && !ring && pinky) { setGesture('l_shape'); return; }
+  setGesture('none');
+}
+
+function lerp(a,b,t){ return a+(b-a)*t; }
+
+function drawChurch() {
+  const l = lights;
+  ctx.clearRect(0,0,W,H);
+
+  const cx = W/2, floor = H*0.95;
+
+  ctx.fillStyle='#04000c';
+  ctx.fillRect(0,0,W,H);
+
+  ctx.save();
+  const cg = ctx.createRadialGradient(cx,H*0.3,0,cx,H*0.3,W*0.6);
+  cg.addColorStop(0,`rgba(26,0,53,${0.5+l.ceiling*0.4})`);
+  cg.addColorStop(0.5,`rgba(13,0,32,0.9)`);
+  cg.addColorStop(1,'rgba(4,0,12,1)');
+  ctx.fillStyle=cg;
+  ctx.fillRect(0,0,W,H);
+  ctx.restore();
+
+  if(l.ceiling > 0.1) {
+    ctx.save();
+    const ag = ctx.createRadialGradient(cx,0,0,cx,H*0.2,W*0.5);
+    ag.addColorStop(0,`rgba(255,102,68,${l.ceiling*0.25})`);
+    ag.addColorStop(0.5,`rgba(180,60,30,${l.ceiling*0.1})`);
+    ag.addColorStop(1,'transparent');
+    ctx.fillStyle=ag;
+    ctx.fillRect(0,0,W,H*0.5);
+    ctx.restore();
+  }
+
+  ctx.save();
+  ctx.strokeStyle=`rgba(180,100,255,${0.15+l.ceiling*0.35})`;
+  ctx.lineWidth=1.2;
+  const archPts = [
+    [cx,H*0.04],[cx-W*0.08,H*0.1],[cx-W*0.18,H*0.22],[cx-W*0.3,H*0.35],
+    [cx-W*0.42,H*0.5],[cx+W*0.08,H*0.1],[cx+W*0.18,H*0.22],[cx+W*0.3,H*0.35],[cx+W*0.42,H*0.5]
+  ];
+  [[0,1,2,3,4],[0,5,6,7,8]].forEach(pts => {
+    ctx.beginPath();
+    ctx.moveTo(archPts[pts[0]][0],archPts[pts[0]][1]);
+    pts.slice(1).forEach(i=>ctx.lineTo(archPts[i][0],archPts[i][1]));
+    ctx.stroke();
+  });
+  ctx.beginPath();
+  ctx.moveTo(cx-W*0.12,H*0.45); ctx.quadraticCurveTo(cx,H*0.02,cx+W*0.12,H*0.45);
+  ctx.stroke();
+  if(l.ceiling>0.05){
+    ctx.shadowColor='rgba(255,100,50,0.8)'; ctx.shadowBlur=20;
+    ctx.strokeStyle=`rgba(255,120,60,${l.ceiling*0.8})`;
+    ctx.stroke();
+    ctx.shadowBlur=0;
+  }
+  ctx.restore();
+
+  const cols = [
+    {x:W*0.1,  h:H*0.55, lk:'leftBack',  side:'L'},
+    {x:W*0.21, h:H*0.46, lk:'leftMid',   side:'L'},
+    {x:W*0.31, h:H*0.38, lk:'leftFront', side:'L'},
+    {x:W*0.9,  h:H*0.55, lk:'rightBack', side:'R'},
+    {x:W*0.79, h:H*0.46, lk:'rightMid',  side:'R'},
+    {x:W*0.69, h:H*0.38, lk:'rightFront',side:'R'},
+  ];
+
+  cols.forEach(col => {
+    const gv = l[col.lk];
+    const cw = W*0.038;
+    const cy2 = floor - col.h;
+
+    ctx.save();
+    const colBg = ctx.createLinearGradient(col.x-cw/2,0,col.x+cw/2,0);
+    colBg.addColorStop(0,'rgba(15,0,25,0.9)');
+    colBg.addColorStop(0.3,`rgba(${40+gv*150},${10+gv*30},${60+gv*150},${0.7+gv*0.3})`);
+    colBg.addColorStop(0.5,`rgba(${80+gv*180},${20+gv*40},${120+gv*180},${0.6+gv*0.4})`);
+    colBg.addColorStop(0.7,`rgba(${40+gv*150},${10+gv*30},${60+gv*150},${0.7+gv*0.3})`);
+    colBg.addColorStop(1,'rgba(15,0,25,0.9)');
+    ctx.fillStyle = colBg;
+    ctx.fillRect(col.x-cw/2, cy2, cw, col.h);
+
+    if(gv > 0.05) {
+      ctx.shadowColor = `rgba(200,80,255,${gv})`;
+      ctx.shadowBlur = 30 + gv*40;
+      ctx.strokeStyle = `rgba(220,${100+gv*80},255,${gv*0.9})`;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(col.x-cw/2, cy2, cw, col.h);
+      ctx.shadowBlur = 0;
+
+      const hg = ctx.createRadialGradient(col.x,cy2+col.h*0.5,0,col.x,cy2+col.h*0.5,W*0.2);
+      hg.addColorStop(0,`rgba(180,60,255,${gv*0.15})`);
+      hg.addColorStop(1,'transparent');
+      ctx.fillStyle=hg;
+      ctx.fillRect(col.x-W*0.2,cy2,W*0.4,col.h);
+    }
+
+    ctx.fillStyle=`rgba(${20+gv*60},${5+gv*10},${30+gv*60},0.95)`;
+    const capW=cw*1.7, capH=H*0.025;
+    ctx.fillRect(col.x-capW/2, cy2-capH, capW, capH);
+    if(gv>0.05){
+      ctx.shadowColor=`rgba(200,80,255,${gv*0.8})`;
+      ctx.shadowBlur=15;
+      ctx.fillRect(col.x-capW/2,cy2-capH,capW,capH);
+      ctx.shadowBlur=0;
+    }
+    ctx.restore();
+  });
+
+  if(l.altar > 0.05) {
+    const ag2 = ctx.createRadialGradient(cx,H*0.38,0,cx,H*0.38,W*0.2);
+    ag2.addColorStop(0,`rgba(180,220,255,${l.altar*0.6})`);
+    ag2.addColorStop(0.4,`rgba(${220-l.altar*60},${100+l.altar*80},${200+l.altar*55},${l.altar*0.3})`);
+    ag2.addColorStop(1,'transparent');
+    ctx.save();
+    ctx.fillStyle=ag2;
+    ctx.beginPath();
+    ctx.ellipse(cx,H*0.5,W*0.18,H*0.45,0,0,Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  ctx.save();
+  const backdropGrad = ctx.createRadialGradient(cx,H*0.42,0,cx,H*0.42,W*0.14);
+  backdropGrad.addColorStop(0,`rgba(140,200,255,${0.08+l.altar*0.45})`);
+  backdropGrad.addColorStop(0.5,`rgba(100,160,220,${0.04+l.altar*0.2})`);
+  backdropGrad.addColorStop(1,'transparent');
+  ctx.fillStyle=backdropGrad;
+  ctx.beginPath();
+  ctx.ellipse(cx,H*0.55,W*0.14,H*0.38,0,0,Math.PI);
+  ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  const aw=W*0.015, ah=H*0.065;
+  const ax=cx, ay=floor-H*0.18;
+  if(l.altar>0.05){ctx.shadowColor='rgba(255,255,255,0.9)';ctx.shadowBlur=15+l.altar*20;}
+  ctx.fillStyle=`rgba(240,230,255,${0.7+l.altar*0.3})`;
+  ctx.fillRect(ax-aw/2,ay-ah,aw,ah);
+  ctx.fillRect(ax-aw*2,ay-ah*0.75,aw*4,aw);
+  ctx.shadowBlur=0;
+  ctx.restore();
+
+  if(l.aisle > 0.05) {
+    const aisleW = W*0.12;
+    const ag3 = ctx.createLinearGradient(cx,H*0.45,cx,floor);
+    ag3.addColorStop(0,`rgba(80,220,140,${l.aisle*0.05})`);
+    ag3.addColorStop(0.5,`rgba(60,200,120,${l.aisle*0.3})`);
+    ag3.addColorStop(1,`rgba(100,255,160,${l.aisle*0.5})`);
+    ctx.save();
+    ctx.fillStyle=ag3;
+    ctx.beginPath();
+    ctx.moveTo(cx-aisleW*0.3,H*0.45);
+    ctx.lineTo(cx+aisleW*0.3,H*0.45);
+    ctx.lineTo(cx+aisleW*0.6,floor);
+    ctx.lineTo(cx-aisleW*0.6,floor);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.shadowColor=`rgba(60,255,120,${l.aisle*0.8})`;
+    ctx.shadowBlur=30;
+    ctx.strokeStyle=`rgba(80,255,140,${l.aisle*0.4})`;
+    ctx.lineWidth=1;
+    ctx.stroke();
+    ctx.shadowBlur=0;
+    ctx.restore();
+  }
+
+  const floorGrad = ctx.createLinearGradient(0,H*0.6,0,floor);
+  floorGrad.addColorStop(0,'rgba(15,0,25,0)');
+  floorGrad.addColorStop(1,`rgba(${20+l.aisle*20},${5+l.aisle*15},${30+l.aisle*15},0.85)`);
+  ctx.fillStyle=floorGrad;
+  ctx.fillRect(0,H*0.6,W,H*0.4);
+
+  const pewCols=['rgba(35,8,55,0.85)','rgba(45,10,65,0.85)'];
+  for(let i=0;i<6;i++){
+    const py=H*0.62+i*(H*0.055);
+    const pw=W*0.28*(1-i*0.03);
+    [[W*0.065,pw],[W*0.935-pw,pw]].forEach(([px,w],side)=>{
+      ctx.fillStyle=pewCols[i%2];
+      ctx.fillRect(px,py,w,H*0.028);
+      ctx.fillStyle='rgba(55,15,80,0.6)';
+      ctx.fillRect(px,py,w,H*0.006);
+    });
+  }
+
+  const mistG = ctx.createLinearGradient(0,floor-H*0.12,0,floor);
+  mistG.addColorStop(0,'transparent');
+  mistG.addColorStop(0.5,`rgba(80,20,120,0.08)`);
+  mistG.addColorStop(1,`rgba(60,10,100,0.15)`);
+  ctx.fillStyle=mistG;
+  ctx.fillRect(0,floor-H*0.12,W,H*0.12);
+
+  ctx.save();
+  ctx.fillStyle=`rgba(${5+lights.ceiling*15},${0},${10+lights.ceiling*10},0.7)`;
+  ctx.fillRect(0,0,W*0.065,H);
+  ctx.fillRect(W*0.935,0,W*0.065,H);
+  ctx.restore();
+}
+
+function animate() {
+  Object.keys(lights).forEach(k => {
+    lights[k] = lerp(lights[k], targetLights[k], 0.06);
+  });
+  drawChurch();
+  requestAnimationFrame(animate);
+}
+animate();
+
+document.getElementById('startBtn').addEventListener('click', async () => {
+  document.getElementById('startBtn').style.display='none';
+  document.getElementById('statusMsg').textContent='Starting camera...';
+
+  try {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  } catch(e) {}
+
+  const camWrap = document.getElementById('camWrap');
+  const video = document.getElementById('cam');
+  const camCanvas = document.getElementById('camCanvas');
+  const camCtx = camCanvas.getContext('2d');
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'}});
+    video.srcObject = stream;
+    video.play();
+    camWrap.style.display='block';
+    document.getElementById('statusMsg').textContent='';
+    document.getElementById('gestureDesc').textContent='Show a gesture below';
+  } catch(e) {
+    document.getElementById('statusMsg').textContent='Camera denied — using demo mode';
+    startDemoMode();
+    return;
+  }
+
+  if (typeof Hands === 'undefined') {
+    document.getElementById('statusMsg').textContent='Demo mode (gesture lib loading)';
+    startDemoMode();
+    return;
+  }
+
+  const hands = new Hands({locateFile: f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`});
+  hands.setOptions({maxNumHands:1,modelComplexity:0,minDetectionConfidence:0.7,minTrackingConfidence:0.5});
+
+  hands.onResults(results => {
+    camCanvas.width = camWrap.offsetWidth;
+    camCanvas.height = camWrap.offsetHeight;
+    camCtx.clearRect(0,0,camCanvas.width,camCanvas.height);
+    if(results.multiHandLandmarks && results.multiHandLandmarks.length>0){
+      const lm = results.multiHandLandmarks[0];
+      camCtx.strokeStyle='rgba(200,100,255,0.8)';
+      camCtx.lineWidth=2;
+      lm.forEach(p=>{
+        const x=p.x*camCanvas.width, y=p.y*camCanvas.height;
+        camCtx.beginPath();camCtx.arc(x,y,3,0,Math.PI*2);
+        camCtx.fillStyle='rgba(220,140,255,0.9)';camCtx.fill();
+      });
+    }
+    detectGesture(results.multiHandLandmarks);
+  });
+
+  const camera = new Camera(video,{
+    onFrame: async()=>{ await hands.send({image:video}); },
+    width:320,height:240
+  });
+  camera.start();
+});
+
+function startDemoMode() {
+  const gestures = ['open','fist','point','peace','thumbs','l_shape','none'];
+  let gi=0;
+  setInterval(()=>{
+    setGesture(gestures[gi%gestures.length]);
+    gi++;
+  }, 2200);
+}
+</script>
